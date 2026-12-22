@@ -38,17 +38,22 @@ def download_headlines(force: bool = False) -> None:
         return
 
     load_dotenv(config.ROOT / ".env")
+    token = os.getenv("KAGGLE_API_TOKEN")
     user, key = os.getenv("KAGGLE_USERNAME"), os.getenv("KAGGLE_KEY")
-    if not user or not key:
+    if token:  # newer single-token format (KGAT_...)
+        auth, headers = None, {"Authorization": f"Bearer {token}"}
+    elif user and key:  # legacy username + key
+        auth, headers = (user, key), {}
+    else:
         raise RuntimeError(
-            "KAGGLE_USERNAME and KAGGLE_KEY must be set in .env "
-            f"(or place {config.KAGGLE_FILE} in {config.RAW_DIR} manually)."
+            "Set KAGGLE_API_TOKEN (or KAGGLE_USERNAME and KAGGLE_KEY) in .env, "
+            f"or place {config.KAGGLE_FILE} in {config.RAW_DIR} manually."
         )
 
     url = (f"https://www.kaggle.com/api/v1/datasets/download/"
            f"{config.KAGGLE_DATASET}/{config.KAGGLE_FILE}")
     print(f"Downloading {config.KAGGLE_FILE} from Kaggle...")
-    resp = requests.get(url, auth=(user, key), timeout=600)
+    resp = requests.get(url, auth=auth, headers=headers, timeout=600)
     resp.raise_for_status()
 
     config.RAW_DIR.mkdir(parents=True, exist_ok=True)
@@ -82,6 +87,25 @@ def deduplicate(df: pd.DataFrame, window_hours: int = config.DEDUP_WINDOW_HOURS)
     return df.loc[~is_copy].drop(columns="_norm")
 
 
+def drop_roundups(df: pd.DataFrame,
+                  min_tickers: int = config.ROUNDUP_MIN_TICKERS) -> pd.DataFrame:
+    """Drop list-style headlines that get tagged to many tickers at once.
+
+    e.g. "Stocks That Hit 52-Week Lows On Thursday" appears once per stock in
+    the list. It isn't news about any one company, and it's caused by that
+    day's price move, so keeping it would build in reverse causality.
+
+    Also drops generic headlines ("Benzinga's Top Upgrades") whose exact text
+    is reused for many different tickers over the whole sample.
+    """
+    norm = _normalize(df["headline"])
+    day = df["timestamp"].dt.date
+    same_day = df.groupby([norm, day])["ticker"].transform("nunique")
+    overall = df.groupby(norm)["ticker"].transform("nunique")
+    return df.loc[(same_day < min_tickers)
+                  & (overall < config.GENERIC_MIN_TICKERS)]
+
+
 def load_headlines(rebuild: bool = False) -> pd.DataFrame:
     """Return the cleaned headline table, building it from the raw CSV if needed.
 
@@ -101,15 +125,21 @@ def load_headlines(rebuild: bool = False) -> pd.DataFrame:
     df["ticker"] = df["ticker"].str.strip().str.upper()
     df = df[df["headline"].str.len() > 0]
 
-    # Source timestamps carry their own UTC offset (e.g. -04:00); parse to UTC
-    # first so mixed offsets (EST vs EDT) are handled, then convert to ET.
-    df["timestamp"] = pd.to_datetime(df["date"], utc=True, errors="coerce")
+    # The CSV mixes two formats: ~4% of rows are full timestamps with a UTC
+    # offset ("2020-06-05 10:30:54-04:00"), the rest are dates only
+    # ("2019-04-09 00:00:00", no offset). Timed rows are parsed via UTC so
+    # EST/EDT offsets are handled; date-only rows are placed at 00:00 ET and
+    # flagged so the alignment step can push them to the next trading day.
+    df["has_time"] = df["date"].str.contains(r"[+-]\d\d:\d\d$")
+    timed = pd.to_datetime(df.loc[df["has_time"], "date"], utc=True,
+                           errors="coerce", format="ISO8601")
+    dated = pd.to_datetime(df.loc[~df["has_time"], "date"].str[:10],
+                           errors="coerce", format="%Y-%m-%d")
+    df["timestamp"] = pd.concat([
+        timed.dt.tz_convert(config.MARKET_TZ),
+        dated.dt.tz_localize(config.MARKET_TZ),
+    ])
     df = df.dropna(subset=["timestamp"]).drop(columns="date")
-    df["timestamp"] = df["timestamp"].dt.tz_convert(config.MARKET_TZ)
-
-    # A timestamp of exactly midnight ET almost always means "date only".
-    # Flag these so the alignment step can treat them conservatively.
-    df["has_time"] = df["timestamp"] != df["timestamp"].dt.normalize()
 
     start = pd.Timestamp(config.START_DATE, tz=config.MARKET_TZ)
     end = pd.Timestamp(config.END_DATE, tz=config.MARKET_TZ) + pd.Timedelta(days=1)
@@ -118,6 +148,10 @@ def load_headlines(rebuild: bool = False) -> pd.DataFrame:
     # Share-class tickers like BRK.B are BRK-B on Yahoo.
     df["ticker"] = df["ticker"].str.replace(".", "-", regex=False)
     df = df[df["ticker"].str.fullmatch(r"[A-Z][A-Z0-9\-]{0,9}")]
+
+    n_before_roundup = len(df)
+    df = drop_roundups(df)
+    n_roundups = n_before_roundup - len(df)
 
     n_before_dedup = len(df)
     df = deduplicate(df)
@@ -129,7 +163,8 @@ def load_headlines(rebuild: bool = False) -> pd.DataFrame:
         keep = keep.head(config.MAX_TICKERS)
     df = df[df["ticker"].isin(keep.index)].reset_index(drop=True)
 
-    print(f"Headlines: {n_raw:,} raw -> {n_before_dedup:,} after cleaning/date filter "
+    print(f"Headlines: {n_raw:,} raw -> {n_before_roundup:,} after cleaning/date filter "
+          f"-> {n_roundups:,} multi-ticker roundups dropped "
           f"-> {n_dupes:,} syndicated duplicates dropped -> {len(df):,} kept "
           f"across {df['ticker'].nunique():,} tickers")
     print(f"Share with a real time of day: {df['has_time'].mean():.1%}")
@@ -144,14 +179,20 @@ def load_headlines(rebuild: bool = False) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 
 def _fetch_closes(tickers: list[str], start: str, end: str) -> pd.DataFrame:
-    """Download split/dividend-adjusted daily closes for a batch of tickers."""
-    data = yf.download(tickers, start=start, end=end, auto_adjust=True,
+    """Download split/dividend-adjusted daily closes for a batch of tickers.
+
+    Renamed tickers (config.TICKER_RENAMES) are fetched under their current
+    symbol and returned under the symbol the headlines use.
+    """
+    yahoo = [config.TICKER_RENAMES.get(t, t) for t in tickers]
+    data = yf.download(yahoo, start=start, end=end, auto_adjust=True,
                        progress=False, threads=True, group_by="column")
     if data.empty:
         return pd.DataFrame()
     closes = data["Close"]
     if isinstance(closes, pd.Series):  # single-ticker batch
-        closes = closes.to_frame(tickers[0])
+        closes = closes.to_frame(yahoo[0])
+    closes = closes.rename(columns=dict(zip(yahoo, tickers)))
     return closes.dropna(axis=1, how="all")
 
 
@@ -176,6 +217,7 @@ def download_prices(tickers: list[str], start: str = config.START_DATE,
     failed = (set(config.FAILED_TICKERS_FILE.read_text().split())
               if config.FAILED_TICKERS_FILE.exists() else set())
 
+    failed -= set(config.TICKER_RENAMES)  # retry anything newly mapped
     wanted = sorted(set(tickers) | {config.MARKET_TICKER})
     todo = [t for t in wanted if t not in cached.columns and t not in failed]
     print(f"Prices: {len(wanted) - len(todo):,} cached/known-missing, "

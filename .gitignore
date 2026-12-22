@@ -1,0 +1,25 @@
+# secrets
+.env
+
+# data (raw downloads, processed tables, price cache, sentiment cache)
+data/
+*.csv.zip
+*.parquet
+
+# model caches
+.cache/
+hf_cache/
+models/
+
+# python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# virtual environments
+.venv/
+venv/
+env/
+
+# os
+.DS_Store

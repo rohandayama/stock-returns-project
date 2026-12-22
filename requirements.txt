@@ -1,0 +1,10 @@
+pandas>=2.2
+numpy>=1.26
+pyarrow>=14
+requests>=2.31
+python-dotenv>=1.0
+yfinance>=0.2.54
+transformers>=4.44
+torch>=2.3
+statsmodels>=0.14
+matplotlib>=3.8

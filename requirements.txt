@@ -1,10 +1,13 @@
-pandas>=2.2
-numpy>=1.26
-pyarrow>=14
+# Versions pinned to the newest torch that still ships for Intel (x86_64) Python
+# on macOS. On a native arm64 / Linux Python, newer torch/transformers/numpy work too.
+numpy>=1.26,<2
+pandas>=2.2,<2.3
+scipy>=1.11,<1.14
+pyarrow>=14,<18
 requests>=2.31
 python-dotenv>=1.0
 yfinance>=0.2.54
-transformers>=4.44
-torch>=2.3
-statsmodels>=0.14
-matplotlib>=3.8
+torch==2.2.2
+transformers==4.44.2
+statsmodels>=0.14,<0.15
+matplotlib>=3.8,<3.10

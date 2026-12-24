@@ -38,7 +38,7 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-Create a `.env` file (see `.env.example`) with your Kaggle API token:
+Create a `.env` file in the project folder with your Kaggle API token:
 
 ```
 KAGGLE_API_TOKEN=your_token_here
